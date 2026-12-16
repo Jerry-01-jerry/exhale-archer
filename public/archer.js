@@ -111,6 +111,32 @@ export function roundSummary(round) {
   };
 }
 
+/**
+ * Warm-up gate before the first arrow. The SDK needs a few seconds of a good picture before the breathing
+ * trace means anything, and its pulse rate takes longer to lock. We only open the range when:
+ *   1. the SDK's own readiness check has said OK (validation code 0) for `okHoldMs`,
+ *   2. we have `traceUs` of breathing trace,
+ *   3. a pulse rate has arrived, or we waited `pulseWaitMs` for it (then the game runs without tremor).
+ * `maxWaitMs` is a hard cap so a dim room never locks the player out. Pure, so it is tested.
+ */
+export const WARMUP = { okHoldMs: 2000, traceUs: 8_000_000, pulseWaitMs: 20_000, maxWaitMs: 60_000, noValidationMs: 10_000 };
+export function readiness({ okForMs, sawValidation, sinceFirstPacketMs, traceSpanUs, pulseRate, sinceTraceReadyMs }, cfg = WARMUP) {
+  const picture = okForMs != null ? okForMs >= cfg.okHoldMs : (!sawValidation && sinceFirstPacketMs >= cfg.noValidationMs);
+  const trace = traceSpanUs >= cfg.traceUs;
+  const pulse = !!pulseRate;
+  const pulseTimedOut = !pulse && picture && trace && sinceTraceReadyMs >= cfg.pulseWaitMs;
+  const capped = sinceFirstPacketMs >= cfg.maxWaitMs;
+  const ready = (picture && trace && (pulse || pulseTimedOut)) || capped;
+  return {
+    ready, pulseTimedOut, capped,
+    steps: [
+      { label: 'Face and chest in view', done: picture },
+      { label: 'Breathing trace (8 s)', done: trace },
+      { label: pulse ? 'Pulse locked' : 'Pulse locking (optional)', done: pulse || pulseTimedOut },
+    ],
+  };
+}
+
 /** Gentle, non-medical game tip based on the current breathing rate. */
 export function coachTip(breathingRate) {
   if (breathingRate == null) return 'Waiting for a breathing signal...';

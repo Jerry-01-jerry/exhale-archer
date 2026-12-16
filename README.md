@@ -15,6 +15,8 @@ out when your chest stops moving. Exhale Archer turns that into a small browser 
 
 Ten arrows per round. Arrows released in the still moment are marked green and counted as "still-shots".
 
+Before the first arrow there is a short warm-up: the range stays closed until the SDK's own readiness check says the picture is good (face and chest in view) and there are 8 seconds of breathing trace. Pulse is optional: the game waits up to 20 s for it, then plays on breathing and blinks only. Readings show "--" until the SDK actually has them. Sounds are generated in code (M mutes), and Play again keeps the same SDK session.
+
 ## Run it
 
 Needs Node.js 20+ (24 recommended) on macOS Apple Silicon, Windows x64 or Linux x64/arm64 (glibc 2.35+), and a free

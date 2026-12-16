@@ -1,4 +1,4 @@
-import { BreathSway, aimOffset, isSteady, Round, coachTip, blinkEdges, roundSummary, explainSdkError } from './archer.js';
+import { BreathSway, aimOffset, isSteady, Round, coachTip, blinkEdges, roundSummary, explainSdkError, readiness, WARMUP } from './archer.js';
 
 const $ = (id) => document.getElementById(id);
 const canvas = $('c'), ctx = canvas.getContext('2d');
@@ -17,6 +17,34 @@ let packets = 0, firstPacketAt = null, lastPacketAt = null, startedAt = null, bl
 let sdkRan = false, clipEnded = false, summaryShown = false;
 const SOURCE_LABEL = { camera: 'LIVE CAMERA', file: 'RECORDED CLIP', sim: 'SIMULATED - not real signals' };
 const DELAY_US = 700_000;     // play the trace slightly behind real time so we can interpolate
+// Warm-up gate state (see readiness() in archer.js)
+let ready = false, okSince = null, sawValidation = false, traceReadyAt = null, gateInfo = null, readyNote = '', readyFlash = 0;
+
+// ---------- sound (Web Audio, generated in code; M toggles mute) ----------
+let actx = null, muted = false;
+function audio() {
+  if (!actx) { try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch { actx = null; } }
+  if (actx && actx.state === 'suspended') actx.resume();
+  return actx;
+}
+function tone(freq, dur, { type = 'sine', gain = 0.15, slideTo = null, delay = 0 } = {}) {
+  const a = audio(); if (!a || muted) return;
+  const t0 = a.currentTime + delay, o = a.createOscillator(), g = a.createGain();
+  o.type = type; o.frequency.setValueAtTime(freq, t0);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
+  g.gain.setValueAtTime(gain, t0); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(g).connect(a.destination); o.start(t0); o.stop(t0 + dur + 0.02);
+}
+function sfx(kind, shot) {
+  if (kind === 'ready') { tone(660, 0.18); tone(990, 0.3, { delay: 0.16 }); }
+  if (kind === 'release') tone(240, 0.16, { type: 'triangle', slideTo: 90, gain: 0.12 });
+  if (kind === 'hit') {
+    if (!shot || shot.score === 0) { tone(110, 0.2, { type: 'square', gain: 0.05, delay: 0.12 }); return; }
+    tone(150, 0.12, { gain: 0.25, delay: 0.12 });
+    if (shot.steady) { tone(880, 0.35, { gain: 0.08, delay: 0.16 }); tone(1320, 0.45, { gain: 0.06, delay: 0.22 }); }
+  }
+}
+window.addEventListener('keydown', (e) => { if (e.code === 'KeyM') muted = !muted; });
 
 // ---------- consent + start ----------
 const agree = $('agree');
@@ -36,7 +64,12 @@ es.addEventListener('hello', (e) => {
   updateButtons();
 });
 es.addEventListener('frame', (e) => onFrame(JSON.parse(e.data)));
-es.addEventListener('hint', (e) => { const d = JSON.parse(e.data); $('hint').textContent = d.hint ? `Camera hint: ${d.hint}` : ''; });
+es.addEventListener('hint', (e) => {
+  const d = JSON.parse(e.data);
+  $('hint').textContent = d.hint ? `Camera hint: ${d.hint}` : '';
+  sawValidation = true;
+  if (d.code === 0) { if (okSince == null) okSince = performance.now(); } else okSince = null;   // 0 = kOk
+});
 es.addEventListener('sdkError', (e) => {
   const d = JSON.parse(e.data);
   const text = explainSdkError(d.code, d.message);
@@ -62,6 +95,8 @@ async function start(source) {
   curSource = body.source; clipName = curSource === 'file' ? body.clip : null;
   packets = 0; firstPacketAt = lastPacketAt = null; startedAt = performance.now(); steadyMs = 0; lastFrameT = null;
   sdkRan = clipEnded = summaryShown = false;
+  ready = source === 'sim'; okSince = null; sawValidation = false; traceReadyAt = null; gateInfo = null; readyNote = ''; readyFlash = 0;
+  audio();   // unlock Web Audio inside the click
   $('summary').classList.add('hidden'); $('hint').textContent = '';
   const badge = $('srcBadge');
   badge.className = 'badge ' + { camera: 'live', file: 'rec', sim: 'sim' }[source];
@@ -76,7 +111,12 @@ $('btnCamera').onclick = () => start('camera');
 $('btnFile').onclick = () => start('file');
 $('btnSim').onclick = () => start('sim');
 $('btnStop').onclick = () => fetch('/stop', { method: 'POST' });
-$('btnAgain').onclick = () => start(curSource);
+// Play again keeps the SDK session running, so the warm-up and the pulse lock carry over to the next round.
+function newRound() {
+  round = new Round(10); lastShot = null; flash = 0; summaryShown = false;
+  $('summary').classList.add('hidden');
+}
+$('btnAgain').onclick = () => (running && curSource && !clipEnded ? newRound() : start(curSource));
 $('btnBack').onclick = () => fetch('/stop', { method: 'POST' });
 window.addEventListener('beforeunload', () => navigator.sendBeacon('/stop'));
 function showConsent() { running = false; $('game').classList.add('hidden'); $('consent').classList.remove('hidden'); $('howto').classList.remove('hidden'); }
@@ -103,9 +143,56 @@ function playhead() {
 // ---------- game ----------
 let current = { x: 0, y: 0, steady: false };
 function release() {
-  if (!running || round.done || playhead() == null) return;
+  if (!running || !ready || round.done || playhead() == null) return;
   lastShot = round.shoot(current.x, current.y, RADIUS, current.steady);
   flash = 1;
+  sfx('release'); sfx('hit', lastShot);
+}
+
+function updateGate() {
+  if (ready || !running || curSource === 'sim') return;
+  const now = performance.now();
+  const span = sway.samples.length > 1 ? sway.latestT - sway.samples[0].t : 0;
+  const r = readiness({
+    okForMs: okSince == null ? null : now - okSince,
+    sawValidation,
+    sinceFirstPacketMs: firstPacketAt == null ? 0 : now - firstPacketAt,
+    traceSpanUs: span,
+    pulseRate,
+    sinceTraceReadyMs: traceReadyAt == null ? 0 : now - traceReadyAt,
+  });
+  if (r.steps[0].done && r.steps[1].done && traceReadyAt == null) traceReadyAt = now;
+  gateInfo = r;
+  if (r.ready) {
+    ready = true; readyFlash = 1; sfx('ready');
+    readyNote = r.capped && !(r.steps[0].done && r.steps[1].done) ? 'Starting anyway: the camera picture never fully settled.'
+      : r.pulseTimedOut ? 'Pulse did not lock this time - playing on breathing and blinks (no tremor).' : '';
+  }
+}
+
+function drawGate() {
+  if (ready || !gateInfo) {
+    if (!ready && curSource !== 'sim') {
+      ctx.fillStyle = 'rgba(10,16,24,.82)'; ctx.fillRect(CX - 210, CY - 60, 420, 120);
+      ctx.fillStyle = '#fff'; ctx.font = 'bold 20px system-ui'; ctx.textAlign = 'center';
+      ctx.fillText('Getting ready...', CX, CY - 20);
+      ctx.font = '14px system-ui'; ctx.fillStyle = 'rgba(232,238,245,.8)';
+      ctx.fillText('Sit back so the camera sees your face and chest.', CX, CY + 10);
+    }
+    return;
+  }
+  const h = 46 + gateInfo.steps.length * 28 + 30;
+  ctx.fillStyle = 'rgba(10,16,24,.88)'; ctx.fillRect(CX - 270, CY - h / 2, 540, h);
+  ctx.textAlign = 'left'; ctx.fillStyle = '#fff'; ctx.font = 'bold 20px system-ui';
+  ctx.fillText('Getting ready - no arrows yet', CX - 246, CY - h / 2 + 32);
+  gateInfo.steps.forEach((s, i) => {
+    const y = CY - h / 2 + 66 + i * 28;
+    ctx.fillStyle = s.done ? '#5ccf8a' : 'rgba(232,238,245,.55)'; ctx.font = 'bold 18px system-ui';
+    ctx.fillText(s.done ? '[x]' : '[ ]', CX - 246, y);
+    ctx.font = '17px system-ui'; ctx.fillText(s.label, CX - 206, y);
+  });
+  ctx.font = '13px system-ui'; ctx.fillStyle = 'rgba(232,238,245,.7)';
+  ctx.fillText('Sit back so face and chest are in view, light on your face, breathe normally.', CX - 246, CY + h / 2 - 14);
 }
 window.addEventListener('keydown', (e) => { if (e.code === 'Space') { e.preventDefault(); release(); } });
 
@@ -118,6 +205,7 @@ function drawTarget() {
 }
 
 function frame() {
+  updateGate();
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   drawTarget();
   for (const s of round.shots) {
@@ -132,16 +220,17 @@ function frame() {
     const now = performance.now();
     steadyMs = current.steady ? steadyMs + (lastFrameT ? now - lastFrameT : 0) : 0;
     lastFrameT = now;
-    if (current.steady) {   // soft green halo that grows while you stay still
+    if (current.steady && ready) {   // soft green halo that grows while you stay still
       const g = Math.min(1, steadyMs / 1200);
       ctx.beginPath(); ctx.arc(CX + off.x, CY + off.y, 22 + 18 * g, 0, Math.PI * 2);
       ctx.fillStyle = `rgba(92,207,138,${0.18 + 0.22 * g})`; ctx.fill();
     }
-    ctx.strokeStyle = current.steady ? '#5ccf8a' : '#ffffff'; ctx.lineWidth = 3;
+    ctx.strokeStyle = !ready ? 'rgba(255,255,255,.45)' : current.steady ? '#5ccf8a' : '#ffffff'; ctx.lineWidth = 3;
     ctx.beginPath(); ctx.arc(CX + off.x, CY + off.y, 16, 0, Math.PI * 2); ctx.stroke();
     ctx.beginPath(); ctx.moveTo(CX + off.x - 26, CY + off.y); ctx.lineTo(CX + off.x + 26, CY + off.y);
     ctx.moveTo(CX + off.x, CY + off.y - 26); ctx.lineTo(CX + off.x, CY + off.y + 26); ctx.stroke(); ctx.lineWidth = 1;
-    $('steady').textContent = current.steady ? 'STEADY - release now' : (v > 0 ? 'rising (breathing in)' : 'falling (breathing out)');
+    $('steady').textContent = !ready ? (v > 0.25 ? 'rising (warming up)' : v < -0.25 ? 'falling (warming up)' : 'still (warming up)')
+      : current.steady ? 'STEADY - release now' : (v > 0 ? 'rising (breathing in)' : 'falling (breathing out)');
     $('steady').style.color = current.steady ? 'var(--ok)' : 'var(--text)';
   } else {
     ctx.fillStyle = '#fff'; ctx.font = '20px system-ui'; ctx.textAlign = 'center';
@@ -152,13 +241,20 @@ function frame() {
     ctx.fillText(lastShot.score === 0 ? 'MISS' : `${lastShot.score}${lastShot.steady ? '  still-shot' : ''}`, CX, 60);
     flash = Math.max(0, flash - 0.012);
   }
+  drawGate();
+  if (readyFlash > 0) {
+    ctx.fillStyle = `rgba(92,207,138,${readyFlash})`; ctx.font = 'bold 30px system-ui'; ctx.textAlign = 'center';
+    ctx.fillText('Ready - first arrow!', CX, CY - RADIUS - 2 > 40 ? CY - RADIUS - 2 : 96);
+    readyFlash = Math.max(0, readyFlash - 0.008);
+  }
   drawOverlay();
   if (round.done && !summaryShown) showSummary();
-  $('br').textContent = breathingRate ? breathingRate.toFixed(0) : '--';
-  $('pr').textContent = pulseRate ? pulseRate.toFixed(0) : '--';
+  // Readings are shown only once the warm-up is done; before that the SDK's numbers are still settling.
+  $('br').textContent = !ready ? (breathingRate ? '...' : '--') : breathingRate ? breathingRate.toFixed(0) : '--';
+  $('pr').textContent = !ready ? (pulseRate ? '...' : '--') : pulseRate ? pulseRate.toFixed(0) : '--';
   $('score').textContent = round.total;
   $('arrows').textContent = `${round.shots.length} / ${round.arrows} arrows, ${round.pauseShots} released in the still moment`;
-  $('tip').textContent = coachTip(breathingRate);
+  $('tip').textContent = readyNote || (ready ? coachTip(breathingRate) : 'Warming up: the SmartSpectra readings need a few seconds of a good picture.');
   drawTrace(t);
   requestAnimationFrame(frame);
 }
