@@ -1,0 +1,21 @@
+{
+  "name": "exhale-archer",
+  "version": "0.1.0",
+  "description": "Aim with your breathing, release with a blink - a SmartSpectra SDK game",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test/*.test.mjs",
+    "setup:clip": "bash scripts/get-sample-clip.sh",
+    "record:demo": "node scripts/record-demo.mjs"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@smartspectra/node-sdk": "3.5.0"
+  },
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  }
+}

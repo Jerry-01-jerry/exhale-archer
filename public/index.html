@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Exhale Archer</title>
+<style>
+  :root { --bg:#0f1720; --panel:#17222e; --text:#e8eef5; --muted:#8fa3b8; --accent:#f2b84b; --ok:#5ccf8a; --bad:#ef6b6b; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1060px; margin: 0 auto; padding: 18px; }
+  h1 { margin: 0 0 4px; font-size: 26px; } .muted { color: var(--muted); }
+  .panel { background: var(--panel); border-radius: 12px; padding: 16px; margin-top: 14px; }
+  button { background: var(--accent); color:#1b1300; border:0; border-radius:8px; padding:9px 14px; font-weight:600; cursor:pointer; }
+  button.secondary { background:#2a3a4b; color:var(--text); }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  .row { display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  #game { display:grid; grid-template-columns: minmax(0,1fr) 300px; gap:14px; }
+  @media (max-width: 860px) { #game { grid-template-columns: 1fr; } }
+  @media (min-width: 1400px) { main { max-width: 1340px; } }
+  canvas { width:100%; height:auto; background:#0b1118; border-radius:12px; display:block; }
+  .stage { display:flex; justify-content:center; }
+  .stage-inner { position:relative; display:inline-block; max-width:100%; }
+  canvas#c { width:min(100%, calc((100vh - 130px) * 720 / 560)); height:auto; }
+  .stage-inner { width:100%; text-align:center; } .stage-inner canvas#c { margin:0 auto; }
+  .steps { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin-top:14px; }
+  .step { background:var(--panel); border-radius:12px; padding:12px 14px; } .step b { color:var(--accent); font-size:20px; margin-right:6px; }
+  @media (max-width: 700px) { .steps { grid-template-columns:1fr; } }
+  .badge { display:inline-block; padding:3px 9px; border-radius:99px; font-size:13px; font-weight:700; letter-spacing:.03em; }
+  .live { background:#3a1414; color:#ff8d8d; } .rec { background:#3a2c10; color:var(--accent); } .sim { background:#1d2c3d; color:#9cc6ff; }
+  .stat { font-size: 28px; font-weight: 700; } .label { font-size: 13px; color: var(--muted); }
+  #steady { font-weight:700; } .hidden { display:none !important; }
+  label.consent { display:flex; gap:10px; align-items:flex-start; margin:10px 0; }
+  ul { margin: 6px 0 0 18px; padding:0; }
+  .summary { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); width:min(600px,88%); max-height:92%; background:rgba(15,23,32,.94); border:1px solid #2a3a4b; border-radius:14px;
+             padding:18px 22px; text-align:center; box-shadow:0 10px 40px rgba(0,0,0,.5); overflow:auto; }
+  .summary .big { font-size:48px; font-weight:800; color:var(--accent); line-height:1.1; }
+  .summary .rank { font-size:18px; font-weight:700; color:var(--ok); margin-bottom:10px; }
+  .summary table { width:100%; border-collapse:collapse; font-size:15px; text-align:left; }
+  .summary td { padding:4px 6px; border-bottom:1px solid #22303e; } .summary td:last-child { text-align:right; font-weight:700; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Exhale Archer</h1>
+  <div class="muted">Aim with your breathing, steady with your stillness, release with a blink. Measured on this computer by the Presage SmartSpectra SDK.</div>
+
+  <section id="howto" class="steps">
+    <div class="step"><b>1</b><strong>Breathe out.</strong> <span class="muted">Your breathing moves the crosshair: up as you breathe in, down as you breathe out.</span></div>
+    <div class="step"><b>2</b><strong>Wait for the green halo.</strong> <span class="muted">In the pause after an exhale the aim goes still: STEADY.</span></div>
+    <div class="step"><b>3</b><strong>Blink to release.</strong> <span class="muted">Hands-free (Space also works). Ten arrows per round.</span></div>
+  </section>
+
+  <section id="consent" class="panel">
+    <strong>Before we turn anything on</strong>
+    <ul>
+      <li>With <b>Live camera</b>, your camera is used only while a round is running. The light turns off when you press Stop.</li>
+      <li>Frames are processed in memory on this computer by the SmartSpectra SDK and then discarded. Nothing is recorded, saved or uploaded by this app.</li>
+      <li>The SDK contacts Presage's server to check the API key, count usage and fetch its models. This app sends it no images or readings, and SDK telemetry is switched off.</li>
+      <li>The numbers are game inputs, not health measurements. This is not a medical device.</li>
+      <li>You can stop at any time. Closing the tab also stops the round.</li>
+    </ul>
+    <label class="consent"><input type="checkbox" id="agree"> <span>I understand, and I agree to let Exhale Archer use my camera (or the chosen recorded clip) for this session.</span></label>
+    <div class="row">
+      <button id="btnCamera" disabled>Start: live camera</button>
+      <select id="clip" class="secondary"></select>
+      <button id="btnFile" class="secondary" disabled>Start: recorded clip</button>
+      <button id="btnSim" class="secondary">Try simulated (no camera, not real signals)</button>
+    </div>
+    <div id="keyNote" class="muted" style="margin-top:8px"></div>
+  </section>
+
+  <section id="game" class="hidden">
+    <div class="stage">
+      <div class="stage-inner">
+        <canvas id="c" width="720" height="560"></canvas>
+        <div id="summary" class="summary hidden">
+          <div class="label">ROUND COMPLETE</div>
+          <div id="sumTotal" class="big">0 / 100</div>
+          <div id="sumRank" class="rank"></div>
+          <table id="sumRows"></table>
+          <div id="sumNote" class="muted" style="margin:8px 0 12px"></div>
+          <div class="row" style="justify-content:center">
+            <button id="btnAgain">Play again</button>
+            <button id="btnBack" class="secondary">Back to start</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="panel" style="margin-top:0">
+      <div class="row" style="justify-content:space-between">
+        <span id="srcBadge" class="badge sim">SIMULATED</span>
+        <button id="btnStop" class="secondary">Stop</button>
+      </div>
+      <div id="clipNote" class="muted" style="font-size:13px;margin-top:6px"></div>
+      <div class="row" style="margin-top:10px">
+        <div><div class="label">Breaths / min</div><div id="br" class="stat">--</div></div>
+        <div><div class="label">Pulse (bpm)</div><div id="pr" class="stat">--</div></div>
+      </div>
+      <div style="margin-top:8px"><span class="label">Crosshair</span> <span id="steady">--</span></div>
+      <canvas id="trace" width="300" height="70" style="margin-top:8px"></canvas>
+      <div class="label">Your breathing (chest) trace, last 15 s</div>
+      <div style="margin-top:12px"><div class="label">Round</div><div id="score" class="stat">0</div><div id="arrows" class="muted"></div></div>
+      <div id="tip" class="muted" style="margin-top:10px"></div>
+      <div id="hint" class="muted" style="margin-top:6px;font-size:13px"></div>
+      <div style="margin-top:8px;font-size:13px"><span id="liveLabel" class="label">SDK signal</span> <span id="live" class="muted"></span></div>
+      <div class="muted" style="margin-top:10px;font-size:13px">Release: blink, or press Space.</div>
+    </div>
+  </section>
+</main>
+<script type="module" src="game.js"></script>
+</body>
+</html>
